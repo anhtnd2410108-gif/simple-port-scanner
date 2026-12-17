@@ -1,4 +1,6 @@
+import json
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # Dictionary of common ports and their default service names
@@ -23,36 +25,78 @@ COMMON_PORTS = {
 }
 
 
+def grab_banner(sock, port):
+    """Try to read a short welcome message (banner) from an open port."""
+    try:
+        # Web ports usually wait for the client to send a request first
+        if port in (80, 8000, 8080):
+            sock.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+
+        # Read up to 1024 bytes and convert bytes into readable text
+        data = sock.recv(1024)
+        banner = data.decode("utf-8", errors="ignore").strip()
+
+        # Keep only the first line so the output stays neat
+        if banner:
+            return banner.splitlines()[0]
+    except socket.error:
+        pass
+
+    return ""
+
+
 def scan_port(ip_address, port):
-    """Check if a single TCP port is open on the target IP."""
-    # Create a TCP socket (AF_INET = IPv4, SOCK_STREAM = TCP)
+    """Check one TCP port. Return a dict with port info if open, else None."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    # Wait at most 0.5 seconds so closed/filtered ports don't freeze the scan
     sock.settimeout(0.5)
 
     try:
-        # connect_ex returns 0 when the connection succeeds (port is open)
         result = sock.connect_ex((ip_address, port))
-        return result == 0
+        if result == 0:
+            service = COMMON_PORTS.get(port, "Unknown")
+            banner = grab_banner(sock, port)
+            return {
+                "port": port,
+                "service": service,
+                "banner": banner,
+            }
     except socket.error:
-        return False
+        pass
     finally:
-        # Always close the socket after checking
         sock.close()
+
+    return None
+
+
+def save_report(target, target_ip, start_port, end_port, open_ports, duration):
+    """Save the scan results into a JSON file."""
+    report = {
+        "target": target,
+        "ip_address": target_ip,
+        "port_range": f"{start_port}-{end_port}",
+        "scan_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "duration_seconds": round(duration, 2),
+        "open_ports": open_ports,
+    }
+
+    filename = "scan_report.json"
+    with open(filename, "w", encoding="utf-8") as file:
+        json.dump(report, file, indent=2)
+
+    return filename
 
 
 def main():
-    print("=" * 45)
-    print("       SIMPLE PORT SCANNER (BASIC)       ")
-    print("=" * 45)
+    print("=" * 50)
+    print("         SIMPLE PORT SCANNER (COMPLETE)         ")
+    print("=" * 50)
     print("Note: Only scan your own machine or authorized systems.\n")
 
-    # 1. Get the target host (default is localhost for safe testing)
+    # 1. Get the target IP or hostname
     target = input("Enter IP or hostname (Press Enter for 127.0.0.1): ").strip()
     if target == "":
         target = "127.0.0.1"
 
-    # Convert hostname (e.g., localhost) into an IPv4 address
     try:
         target_ip = socket.gethostbyname(target)
     except socket.gaierror:
@@ -78,18 +122,29 @@ def main():
     start_time = datetime.now()
     open_ports = []
 
-    # 3. Loop through each port and check if it is open
-    for port in range(start_port, end_port + 1):
-        if scan_port(target_ip, port):
-            service = COMMON_PORTS.get(port, "Unknown")
-            print(f"  [OPEN] Port {port:<5} ({service})")
-            open_ports.append(port)
+    # 3. Scan multiple ports at the same time using a thread pool
+    ports = range(start_port, end_port + 1)
+    with ThreadPoolExecutor(max_workers=100) as executor:
+        results = executor.map(lambda p: scan_port(target_ip, p), ports)
 
-    # 4. Print a summary of the scan
-    duration = datetime.now() - start_time
-    print("-" * 45)
-    print(f"Finished in {duration.total_seconds():.2f} seconds.")
+        for info in results:
+            if info is not None:
+                open_ports.append(info)
+                line = f"  [OPEN] Port {info['port']:<5} ({info['service']})"
+                if info["banner"]:
+                    line += f" - {info['banner']}"
+                print(line)
+
+    # 4. Print summary and save JSON report
+    duration = (datetime.now() - start_time).total_seconds()
+    report_file = save_report(
+        target, target_ip, start_port, end_port, open_ports, duration
+    )
+
+    print("-" * 50)
+    print(f"Finished in {duration:.2f} seconds.")
     print(f"Total open ports found: {len(open_ports)}")
+    print(f"Report saved to: {report_file}")
 
 
 if __name__ == "__main__":
